@@ -29,6 +29,7 @@
 #include <BRepCheck_Analyzer.hxx>
 #include <BRepFilletAPI_MakeChamfer.hxx>
 #include <BRepPrimAPI_MakeBox.hxx>
+#include <BRepPrimAPI_MakeCone.hxx>
 #include <BRepPrimAPI_MakeCylinder.hxx>
 #include <BRep_Tool.hxx>
 #include <gp_Ax1.hxx>
@@ -643,5 +644,75 @@ TEST(BRepFilletAPI_MakeChamferTest, Issue1854_FaceConsumingChamferOnLocatedShape
     BRepGProp::VolumeProperties(aShape, aBaseProps);
     BRepGProp::VolumeProperties(aResult, aResultProps);
     EXPECT_NEAR(aBaseProps.Mass() - aResultProps.Mass(), aExpectedVolume, 1.e-6);
+  }
+}
+
+// A chamfer leg equal to the width of a ring face puts the chamfer line on the inner circle of the
+// ring. The ring is consumed and must not be rebuilt as a disc.
+TEST(BRepFilletAPI_MakeChamferTest, RingConsumingChamferLeavesNoStrayFace)
+{
+  const double aRadius = 8.0;
+  const double aWidth  = 1.0;
+  const double aHeight = 10.0;
+
+  // Bottom radius of the outer wall: a cylindrical and a conical tube.
+  for (const double aBottomRadius : {aRadius, aRadius + 0.05})
+  {
+    SCOPED_TRACE(aBottomRadius);
+    TopoDS_Shape anOuter, anInner;
+    if (aBottomRadius == aRadius)
+    {
+      anOuter = BRepPrimAPI_MakeCylinder(aRadius, aHeight).Shape();
+      anInner = BRepPrimAPI_MakeCylinder(aRadius - aWidth, aHeight).Shape();
+    }
+    else
+    {
+      anOuter = BRepPrimAPI_MakeCone(aBottomRadius, aRadius, aHeight).Shape();
+      anInner = BRepPrimAPI_MakeCone(aBottomRadius - aWidth, aRadius - aWidth, aHeight).Shape();
+    }
+    BRepAlgoAPI_Cut aCut(anOuter, anInner);
+    ASSERT_TRUE(aCut.IsDone());
+    const TopoDS_Shape aTube = aCut.Shape();
+
+    NCollection_IndexedDataMap<TopoDS_Shape,
+                               NCollection_List<TopoDS_Shape>,
+                               TopTools_ShapeMapHasher>
+      anEdgeFaceMap;
+    TopExp::MapShapesAndAncestors(aTube, TopAbs_EDGE, TopAbs_FACE, anEdgeFaceMap);
+
+    BRepFilletAPI_MakeChamfer aChamfer(aTube);
+    for (int anIndex = 1; anIndex <= anEdgeFaceMap.Extent(); ++anIndex)
+    {
+      const TopoDS_Edge& anEdge = TopoDS::Edge(anEdgeFaceMap.FindKey(anIndex));
+      BRepAdaptor_Curve  aCurve(anEdge);
+      if (aCurve.GetType() == GeomAbs_Circle
+          && std::abs(aCurve.Circle().Radius() - aRadius) <= Precision::Confusion()
+          && std::abs(aCurve.Circle().Location().Z() - aHeight) <= Precision::Confusion())
+      {
+        aChamfer.Add(aWidth, aWidth, anEdge, TopoDS::Face(anEdgeFaceMap(anIndex).First()));
+      }
+    }
+    ASSERT_EQ(aChamfer.NbContours(), 1);
+    aChamfer.Build();
+    ASSERT_TRUE(aChamfer.IsDone());
+    const TopoDS_Shape& aResult = aChamfer.Shape();
+    EXPECT_TRUE(BRepCheck_Analyzer(aResult).IsValid());
+
+    NCollection_IndexedMap<TopoDS_Shape, TopTools_ShapeMapHasher> aFaces, aSolids;
+    TopExp::MapShapes(aResult, TopAbs_FACE, aFaces);
+    TopExp::MapShapes(aResult, TopAbs_SOLID, aSolids);
+    EXPECT_EQ(aSolids.Extent(), 1);
+    EXPECT_EQ(aFaces.Extent(), 4);
+
+    // The removed ring is the chamfer triangle revolved around the axis.
+    const double aSlope  = (aBottomRadius - aRadius) / aHeight;
+    const double aLength = std::sqrt(1.0 + aSlope * aSlope);
+    const double anArea  = 0.5 * aWidth * aWidth / aLength;
+    const double aCenter = (3.0 * aRadius - aWidth + aWidth * aSlope / aLength) / 3.0;
+
+    GProp_GProps aTubeProps, aResultProps;
+    BRepGProp::VolumeProperties(aTube, aTubeProps);
+    BRepGProp::VolumeProperties(aResult, aResultProps);
+    EXPECT_NEAR(aTubeProps.Mass() - aResultProps.Mass(), 2.0 * M_PI * aCenter * anArea, 1.e-6);
   }
 }

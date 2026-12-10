@@ -252,6 +252,23 @@ static bool IsConsumedByCoincidentCurves(
       }
     }
   }
+  // A curve replacing a closed boundary edge of the face leaves a ring of zero width.
+  for (TopOpeBRepDS_CurveIterator aCurveIt(theDataStructure->FaceCurves(theFace)); aCurveIt.More();
+       aCurveIt.Next())
+  {
+    const TopoDS_Edge& anEdge = theDataStructure->Curve(aCurveIt.Current()).ExistingEdge();
+    if (anEdge.IsNull() || !BRep_Tool::IsClosed(anEdge))
+    {
+      continue;
+    }
+    for (TopExp_Explorer anEdgeIt(theFace, TopAbs_EDGE); anEdgeIt.More(); anEdgeIt.Next())
+    {
+      if (anEdge.IsSame(anEdgeIt.Current()))
+      {
+        return true;
+      }
+    }
+  }
   return false;
 }
 
