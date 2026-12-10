@@ -91,9 +91,10 @@ Standard_EXPORT void debspf(const int i)
 //=================================================================================================
 
 static TopoDS_Shape SubstituteCoincidentEdges(
-  const TopoDS_Shape&                                                             theShape,
-  const NCollection_DataMap<TopoDS_Shape, TopoDS_Shape, TopTools_ShapeMapHasher>& theEdges,
-  const TopOpeBRepDS_BuildTool&                                                   theBuildTool)
+  const TopoDS_Shape& theShape,
+  const NCollection_DataMap<TopoDS_Shape, NCollection_List<TopoDS_Shape>, TopTools_ShapeMapHasher>&
+                                theEdges,
+  const TopOpeBRepDS_BuildTool& theBuildTool)
 {
   if (theShape.ShapeType() != TopAbs_FACE && theShape.ShapeType() != TopAbs_WIRE)
   {
@@ -110,12 +111,19 @@ static TopoDS_Shape SubstituteCoincidentEdges(
     TopoDS_Shape aSubShape = anIt.Value();
     if (aSubShape.ShapeType() == TopAbs_EDGE && theEdges.IsBound(aSubShape))
     {
-      const TopAbs_Orientation anOrientation = aSubShape.Orientation();
-      aSubShape                              = theEdges(aSubShape);
-      aSubShape.Orientation(anOrientation);
+      // An edge is only a sub-shape of a wire here.
+      for (NCollection_List<TopoDS_Shape>::Iterator aPieceIt(theEdges(aSubShape)); aPieceIt.More();
+           aPieceIt.Next())
+      {
+        const TopoDS_Shape& aPiece = aPieceIt.Value();
+        theBuildTool.AddWireEdge(
+          aCopy,
+          aPiece.Oriented(TopAbs::Compose(aSubShape.Orientation(), aPiece.Orientation())));
+      }
       isModified = true;
+      continue;
     }
-    else if (aSubShape.ShapeType() == TopAbs_WIRE)
+    if (aSubShape.ShapeType() == TopAbs_WIRE)
     {
       TopoDS_Shape aNewWire = SubstituteCoincidentEdges(aSubShape, theEdges, theBuildTool);
       isModified            = isModified || !aNewWire.IsSame(aSubShape);

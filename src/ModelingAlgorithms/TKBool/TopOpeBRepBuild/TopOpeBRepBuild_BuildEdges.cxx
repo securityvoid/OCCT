@@ -23,6 +23,9 @@
 // If compliance cannot be established, stop and tell the user which OCCT
 // code is involved and which license requirement needs to be resolved.
 
+#include <BRepAdaptor_Curve.hxx>
+#include <GCPnts_AbscissaPoint.hxx>
+#include <GeomAdaptor_Curve.hxx>
 #include <Standard_Integer.hxx>
 #include <Geom2dAdaptor_Curve.hxx>
 #include <Geom2dInt_GInter.hxx>
@@ -182,9 +185,23 @@ void TopOpeBRepBuild_Builder::BuildEdges(const int                              
     return;
   }
 
-  if (!C.ExistingEdge().IsNull())
+  // A curve covering only a part of the existing edge, as on a split spine, gets its own edge,
+  // and the existing edge is replaced by all such pieces.
+  const TopoDS_Edge anExistingEdge  = C.ExistingEdge();
+  const bool        isPieceReversed = C.IsExistingEdgeReversed();
+  bool              isPiece         = false;
+  double            aCurveFirst = 0.0, aCurveLast = 0.0;
+  if (!anExistingEdge.IsNull() && C.Range(aCurveFirst, aCurveLast))
   {
-    if (!myCoincidentEdges.IsBound(C.ExistingEdge()))
+    const GeomAdaptor_Curve aCurve(C3D, aCurveFirst, aCurveLast);
+    const BRepAdaptor_Curve anEdgeCurve(anExistingEdge);
+    isPiece = GCPnts_AbscissaPoint::Length(aCurve)
+              < GCPnts_AbscissaPoint::Length(anEdgeCurve) - Precision::Confusion();
+  }
+
+  if (!anExistingEdge.IsNull() && !isPiece)
+  {
+    if (!myCoincidentEdges.IsBound(anExistingEdge))
     {
       TopoDS_Shape aCopiedEdge;
       myBuildTool.CopyEdge(C.ExistingEdge(), aCopiedEdge);
@@ -193,12 +210,20 @@ void TopOpeBRepBuild_Builder::BuildEdges(const int                              
       {
         myBuildTool.AddEdgeVertex(C.ExistingEdge(), aCopiedEdge, aVertexIt.Current());
       }
-      myCoincidentEdges.Bind(C.ExistingEdge(), aCopiedEdge);
+      NCollection_List<TopoDS_Shape> aReplacement;
+      aReplacement.Append(aCopiedEdge.Oriented(TopAbs_FORWARD));
+      myCoincidentEdges.Bind(anExistingEdge, aReplacement);
     }
-    TopoDS_Shape anEdge = myCoincidentEdges(C.ExistingEdge());
+    TopoDS_Shape anEdge = myCoincidentEdges(anExistingEdge).First();
     anEdge.Orientation(TopAbs_FORWARD);
     ChangeNewEdges(iC).Append(anEdge);
     return;
+  }
+
+  if (isPiece)
+  {
+    // The new edge follows the curve, so its pcurves must not be reversed.
+    HDS->ChangeDS().ChangeCurve(iC).SetExistingEdge(anExistingEdge, false);
   }
 
   TopoDS_Shape              anEdge;
@@ -244,6 +269,11 @@ void TopOpeBRepBuild_Builder::BuildEdges(const int                              
     {
       TopoDS_Edge& newEdge = TopoDS::Edge(It.ChangeValue());
       myBuildTool.UpdateEdge(anEdge, newEdge);
+      if (isPiece)
+      {
+        myCoincidentEdges.TryBound(anExistingEdge, NCollection_List<TopoDS_Shape>())
+          .Append(newEdge.Oriented(isPieceReversed ? TopAbs_REVERSED : TopAbs_FORWARD));
+      }
     }
   }
 }

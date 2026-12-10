@@ -15,6 +15,8 @@
 #include <BRepAlgoAPI_Fuse.hxx>
 #include <BRepAdaptor_Curve.hxx>
 #include <BRepAdaptor_Surface.hxx>
+#include <BOPAlgo_Builder.hxx>
+#include <BRepBuilderAPI_MakeVertex.hxx>
 #include <BRepBuilderAPI_NurbsConvert.hxx>
 #include <BRepGProp.hxx>
 #include <ChFiDS_ChamfMode.hxx>
@@ -54,6 +56,8 @@
 #include <gtest/gtest.h>
 #include <algorithm>
 #include <cmath>
+#include <utility>
+#include <vector>
 
 namespace
 {
@@ -643,5 +647,130 @@ TEST(BRepFilletAPI_MakeChamferTest, Issue1854_FaceConsumingChamferOnLocatedShape
     BRepGProp::VolumeProperties(aShape, aBaseProps);
     BRepGProp::VolumeProperties(aResult, aResultProps);
     EXPECT_NEAR(aBaseProps.Mass() - aResultProps.Mass(), aExpectedVolume, 1.e-6);
+  }
+}
+
+// The rim between a plane and a cylinder face of height aBand is a full circle split into arcs.
+// The seam of the cylinder face lies at one of the arc ends. A chamfer distance on the cylinder
+// equal to aBand consumes the cylinder face.
+TEST(BRepFilletAPI_MakeChamferTest, FaceConsumingChamferOnSplitCircularRim)
+{
+  const double aRadius    = 10.0;
+  const double aCore      = 9.5;
+  const double aBand      = 0.5;
+  const double aPlaneDist = 0.3;
+  const auto   aCylinder  = [](const double theZ, const double theRadius, const double theHeight) {
+    const gp_Ax2 anAxes(gp_Pnt(0.0, 0.0, theZ), gp::DZ());
+    return BRepPrimAPI_MakeCylinder(anAxes, theRadius, theHeight).Shape();
+  };
+  const TopoDS_Shape aBoss =
+    BRepAlgoAPI_Fuse(aCylinder(-5.0, aCore, 5.0), aCylinder(0.0, aRadius, aBand)).Shape();
+  const TopoDS_Shape aCounterbore =
+    BRepAlgoAPI_Cut(aCylinder(-5.0, 12.0, 5.0 + aBand), aBoss).Shape();
+
+  struct Rim
+  {
+    TopoDS_Shape Shape;
+    double       Height;
+    double       CentroidRadius;
+  };
+
+  const Rim aRims[] = {{aBoss, 0.0, aRadius - aPlaneDist / 3.0},
+                       {aCounterbore, aBand, aRadius + aPlaneDist / 3.0}};
+  // Angles splitting the rim in addition to the seam.
+  const std::vector<std::vector<double>> aSplits = {{},
+                                                    {M_PI_2},
+                                                    {1.5 * M_PI},
+                                                    {2.0 * M_PI / 3.0, 4.0 * M_PI / 3.0}};
+
+  for (const Rim& aRim : aRims)
+  {
+    for (const std::vector<double>& anAngles : aSplits)
+    {
+      SCOPED_TRACE(testing::Message()
+                   << "rim height " << aRim.Height << ", arcs " << anAngles.size() + 1
+                   << ", first split " << (anAngles.empty() ? 0.0 : anAngles.front()));
+      TopoDS_Shape aShape = aRim.Shape;
+      if (!anAngles.empty())
+      {
+        BOPAlgo_Builder aSplitter;
+        aSplitter.AddArgument(aRim.Shape);
+        for (const double anAngle : anAngles)
+        {
+          const gp_Pnt aPoint(aRadius * std::cos(anAngle),
+                              aRadius * std::sin(anAngle),
+                              aRim.Height);
+          aSplitter.AddArgument(BRepBuilderAPI_MakeVertex(aPoint).Shape());
+        }
+        aSplitter.Perform();
+        ASSERT_FALSE(aSplitter.HasErrors());
+        aShape = TopExp_Explorer(aSplitter.Shape(), TopAbs_SOLID).Current();
+      }
+
+      NCollection_IndexedDataMap<TopoDS_Shape,
+                                 NCollection_List<TopoDS_Shape>,
+                                 TopTools_ShapeMapHasher>
+        anEdgeFaceMap;
+      TopExp::MapShapesAndAncestors(aShape, TopAbs_EDGE, TopAbs_FACE, anEdgeFaceMap);
+      std::vector<std::pair<TopoDS_Edge, TopoDS_Face>> anArcs;
+      for (int anIndex = 1; anIndex <= anEdgeFaceMap.Extent(); ++anIndex)
+      {
+        const TopoDS_Edge&      anEdge = TopoDS::Edge(anEdgeFaceMap.FindKey(anIndex));
+        const BRepAdaptor_Curve aCurve(anEdge);
+        if (aCurve.GetType() != GeomAbs_Circle
+            || std::abs(aCurve.Circle().Radius() - aRadius) > Precision::Confusion()
+            || std::abs(aCurve.Circle().Location().Z() - aRim.Height) > Precision::Confusion())
+        {
+          continue;
+        }
+        for (const TopoDS_Shape& aFace : anEdgeFaceMap(anIndex))
+        {
+          if (BRepAdaptor_Surface(TopoDS::Face(aFace)).GetType() == GeomAbs_Cylinder)
+          {
+            anArcs.emplace_back(anEdge, TopoDS::Face(aFace));
+          }
+        }
+      }
+      ASSERT_EQ(anArcs.size(), anAngles.size() + 1);
+
+      NCollection_IndexedMap<TopoDS_Shape, TopTools_ShapeMapHasher> aBaseFaces;
+      TopExp::MapShapes(aShape, TopAbs_FACE, aBaseFaces);
+      GProp_GProps aBaseProps;
+      BRepGProp::VolumeProperties(aShape, aBaseProps);
+
+      // Distances on the cylinder face: shorter than, equal to and longer than its height.
+      for (const double aDist : {0.8 * aBand, aBand, 1.2 * aBand})
+      {
+        SCOPED_TRACE(testing::Message() << "distance " << aDist);
+        BRepFilletAPI_MakeChamfer aChamfer(aShape);
+        for (const auto& [anArc, aFace] : anArcs)
+        {
+          aChamfer.Add(aDist, aPlaneDist, anArc, aFace);
+        }
+        aChamfer.Build();
+        if (aDist > aBand)
+        {
+          EXPECT_FALSE(aChamfer.IsDone());
+          continue;
+        }
+        ASSERT_TRUE(aChamfer.IsDone());
+        const TopoDS_Shape& aResult = aChamfer.Shape();
+        EXPECT_TRUE(BRepCheck_Analyzer(aResult).IsValid());
+
+        // One chamfer face per arc; the cylinder face disappears when it is consumed.
+        NCollection_IndexedMap<TopoDS_Shape, TopTools_ShapeMapHasher> aFaces, aSolids;
+        TopExp::MapShapes(aResult, TopAbs_FACE, aFaces);
+        TopExp::MapShapes(aResult, TopAbs_SOLID, aSolids);
+        EXPECT_EQ(aSolids.Extent(), 1);
+        const int aNbArcs = static_cast<int>(anArcs.size());
+        EXPECT_EQ(aFaces.Extent(), aBaseFaces.Extent() + aNbArcs - (aDist < aBand ? 0 : 1));
+
+        GProp_GProps aResultProps;
+        BRepGProp::VolumeProperties(aResult, aResultProps);
+        EXPECT_NEAR(aBaseProps.Mass() - aResultProps.Mass(),
+                    2.0 * M_PI * aRim.CentroidRadius * aDist * aPlaneDist / 2.0,
+                    1.e-6);
+      }
+    }
   }
 }

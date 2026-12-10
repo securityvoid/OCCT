@@ -451,8 +451,11 @@ void ChFi3d_Builder::Trunc(const occ::handle<ChFiDS_SurfData>&   SD,
       TopoDS_Face               F2  = BS2->Face();
       const ChFiDS_CommonPoint& cp1 = SD->Vertex(isfirst, 1);
       const ChFiDS_CommonPoint& cp2 = SD->Vertex(isfirst, 2);
-      if (!((cp1.IsOnArc() && SearchFace(Spine, cp1, F1, FBID))
-            || (cp2.IsOnArc() && SearchFace(Spine, cp2, F2, FBID))))
+      // A common point on a seam has no neighbouring face, but must not be discarded either.
+      if (!((cp1.IsOnArc()
+             && (BRep_Tool::IsClosed(cp1.Arc(), F1) || SearchFace(Spine, cp1, F1, FBID)))
+            || (cp2.IsOnArc()
+                && (BRep_Tool::IsClosed(cp2.Arc(), F2) || SearchFace(Spine, cp2, F2, FBID)))))
       {
         tron = ChFi3d_KParticular(Spine, ivois, *BS1, *BS2);
       }
@@ -1575,11 +1578,11 @@ bool ChFi3d_Builder::SplitKPart(const occ::handle<ChFiDS_SurfData>&             
     {
       lsp = ResetProl(DStr, CD7, Spine, Iedge, false);
     }
-    if (Spine->IsPeriodic() && Iedge == Spine->NbEdges() && lsp < fsp)
+    if (Spine->IsPeriodic() && Iedge == Spine->NbEdges() && lsp < fsp + tolesp)
     {
       lsp += Spine->Period();
     }
-    else if (Spine->IsPeriodic() && Iedge == 1 && lsp < fsp)
+    else if (Spine->IsPeriodic() && Iedge == 1 && lsp < fsp + tolesp)
     {
       fsp -= Spine->Period();
     }
